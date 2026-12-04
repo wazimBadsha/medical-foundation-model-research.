@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
 import json
+import os
 import random
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,13 +17,34 @@ from peft import LoraConfig, get_peft_model
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
-    DataCollatorForLanguageModeling,
+    DataCollatorForSeq2Seq,
     Trainer,
+    TrainerCallback,
     TrainingArguments,
 )
 
 from mfm_research.config import load_yaml
 from mfm_research.data import SFTRecord, iter_jsonl
+
+
+_COMMIT_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
+
+
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_immutable_revision(revision: str | None, label: str = "model") -> str:
+    if not revision or not _COMMIT_PATTERN.fullmatch(revision):
+        raise ValueError(
+            f"{label} revision must be an immutable 40- or 64-character commit SHA; "
+            "replace the placeholder in the config before running."
+        )
+    return revision
 
 
 def _load_records(path: str, max_samples: int | None = None) -> list[SFTRecord]:
@@ -31,30 +56,117 @@ def _load_records(path: str, max_samples: int | None = None) -> list[SFTRecord]:
     return records
 
 
-def _format_record(record: SFTRecord, tokenizer: Any) -> str:
+def _tokenize_record(
+    record: SFTRecord,
+    tokenizer: Any,
+    max_length: int,
+    assistant_only_loss: bool = True,
+) -> dict[str, list[int]]:
     messages = [message.model_dump() for message in record.messages]
     if getattr(tokenizer, "chat_template", None):
-        return tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=False
-        )
-    return "\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
+        if assistant_only_loss:
+            try:
+                encoded = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=False,
+                    return_dict=True,
+                    return_assistant_tokens_mask=True,
+                    truncation=True,
+                    max_length=max_length,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Assistant-only loss requires a chat template that supports "
+                    "return_assistant_tokens_mask. Select a compatible template or "
+                    "explicitly set assistant_only_loss: false."
+                ) from exc
+            input_ids = list(encoded["input_ids"])
+            assistant_mask = encoded.get("assistant_masks", encoded.get("assistant_mask"))
+            if assistant_mask is None or len(assistant_mask) != len(input_ids):
+                raise ValueError(
+                    "Tokenizer chat template did not return a valid assistant token mask. "
+                    "Do not silently fall back to full-sequence loss."
+                )
+            labels = [
+                token_id if is_assistant else -100
+                for token_id, is_assistant in zip(input_ids, assistant_mask, strict=True)
+            ]
+            if all(label == -100 for label in labels):
+                raise ValueError(
+                    f"Record {record.id} has no assistant tokens marked for training."
+                )
+            return {"input_ids": input_ids, "attention_mask": list(encoded["attention_mask"]),
+                    "labels": labels}
 
-
-def _tokenize_dataset(records: list[SFTRecord], tokenizer: Any, max_length: int) -> Dataset:
-    texts = [_format_record(record, tokenizer) for record in records]
-    dataset = Dataset.from_dict({"text": texts})
-
-    def tokenize(batch: dict[str, list[str]]) -> dict[str, Any]:
-        encoded = tokenizer(
-            batch["text"],
+        encoded = tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=False,
+            return_dict=True,
             truncation=True,
             max_length=max_length,
-            padding=False,
         )
-        encoded["labels"] = [ids.copy() for ids in encoded["input_ids"]]
-        return encoded
+        input_ids = list(encoded["input_ids"])
+        return {
+            "input_ids": input_ids,
+            "attention_mask": list(encoded["attention_mask"]),
+            "labels": input_ids.copy(),
+        }
 
-    return dataset.map(tokenize, batched=True, remove_columns=["text"])
+    if assistant_only_loss:
+        raise ValueError(
+            "Assistant-only loss requires a tokenizer chat template with assistant masks. "
+            "Configure a compatible template or explicitly disable assistant_only_loss."
+        )
+    text = "\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
+    encoded = tokenizer(
+        text, truncation=True, max_length=max_length, padding=False
+    )
+    input_ids = list(encoded["input_ids"])
+    return {
+        "input_ids": input_ids,
+        "attention_mask": list(encoded["attention_mask"]),
+        "labels": input_ids.copy(),
+    }
+
+
+def _tokenize_dataset(
+    records: list[SFTRecord],
+    tokenizer: Any,
+    max_length: int,
+    assistant_only_loss: bool = True,
+) -> Dataset:
+    features = [
+        _tokenize_record(record, tokenizer, max_length, assistant_only_loss)
+        for record in records
+    ]
+    return Dataset.from_list(features)
+
+
+class JsonlMetricsCallback(TrainerCallback):
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def on_log(self, args: Any, state: Any, control: Any, logs: dict[str, Any] | None = None,
+               **kwargs: Any) -> Any:
+        if logs:
+            event = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "step": state.global_step,
+                "metrics": logs,
+            }
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event, default=str) + "\n")
+        return control
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def run_training(config: dict[str, Any]) -> Path:
@@ -63,6 +175,7 @@ def run_training(config: dict[str, Any]) -> Path:
     train_cfg = config["training"]
     lora_cfg = config["lora"]
     runtime_cfg = config.get("runtime", {})
+    model_revision = validate_immutable_revision(model_cfg.get("revision"))
 
     seed = int(train_cfg.get("seed", 42))
     random.seed(seed)
@@ -80,7 +193,7 @@ def run_training(config: dict[str, Any]) -> Path:
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_cfg["name_or_path"],
-        revision=model_cfg.get("revision"),
+        revision=model_revision,
         trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
     )
     if tokenizer.pad_token is None:
@@ -92,7 +205,7 @@ def run_training(config: dict[str, Any]) -> Path:
     dtype = getattr(torch, dtype_name) if dtype_name in {"float16", "bfloat16", "float32"} else "auto"
     model = AutoModelForCausalLM.from_pretrained(
         model_cfg["name_or_path"],
-        revision=model_cfg.get("revision"),
+        revision=model_revision,
         trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
         torch_dtype=dtype,
     )
@@ -112,19 +225,27 @@ def run_training(config: dict[str, Any]) -> Path:
     model = get_peft_model(model, peft_config)
     model.print_trainable_parameters()
 
+    max_length = int(model_cfg.get("max_seq_length", 2048))
+    assistant_only_loss = bool(train_cfg.get("assistant_only_loss", True))
     train_dataset = _tokenize_dataset(
-        train_records, tokenizer, int(model_cfg.get("max_seq_length", 2048))
+        train_records, tokenizer, max_length, assistant_only_loss
     )
     eval_dataset = (
         _tokenize_dataset(
-            validation_records, tokenizer, int(model_cfg.get("max_seq_length", 2048))
+            validation_records, tokenizer, max_length, assistant_only_loss
         )
         if validation_records
         else None
     )
 
-    output_dir = Path(train_cfg["output_dir"])
-    output_dir.mkdir(parents=True, exist_ok=True)
+    config_json = json.dumps(config, sort_keys=True, separators=(",", ":"), default=str)
+    config_hash = hashlib.sha256(config_json.encode("utf-8")).hexdigest()
+    created_at = datetime.now(timezone.utc)
+    run_id = f"{created_at.strftime('%Y%m%dT%H%M%SZ')}-{config_hash[:12]}"
+    base_output_dir = Path(train_cfg["output_dir"])
+    output_dir = base_output_dir / run_id
+    output_dir.mkdir(parents=True, exist_ok=False)
+
     report_to = runtime_cfg.get("report_to", "none")
     report_to = [] if report_to in (None, "none", "null") else report_to
     args = TrainingArguments(
@@ -158,23 +279,40 @@ def run_training(config: dict[str, Any]) -> Path:
         args=args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
-        data_collator=DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False),
+        data_collator=DataCollatorForSeq2Seq(
+            tokenizer=tokenizer, padding=True, label_pad_token_id=-100
+        ),
+        callbacks=[JsonlMetricsCallback(output_dir / "metrics.jsonl")],
     )
     trainer.train()
     trainer.save_model(str(output_dir))
     tokenizer.save_pretrained(str(output_dir))
 
     manifest = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "run_id": run_id,
+        "created_at_utc": created_at.isoformat(),
         "model_name_or_path": model_cfg["name_or_path"],
-        "model_revision": model_cfg.get("revision"),
+        "model_revision": model_revision,
+        "tokenizer_name_or_path": model_cfg["name_or_path"],
+        "tokenizer_revision": model_revision,
         "train_file": data_cfg["train_file"],
+        "train_sha256": sha256_file(data_cfg["train_file"]),
         "validation_file": validation_path if eval_dataset is not None else None,
+        "validation_sha256": sha256_file(validation_path) if eval_dataset is not None else None,
         "train_records": len(train_records),
         "validation_records": len(validation_records) if validation_records else 0,
+        "assistant_only_loss": assistant_only_loss,
         "seed": seed,
+        "config_sha256": config_hash,
         "config": config,
-        "note": "Full-sequence causal language-model loss; inspect and adapt masking for task-specific SFT.",
+        "git_commit": os.getenv("GITHUB_SHA"),
+        "python_version": __import__("platform").python_version(),
+        "torch_version": torch.__version__,
+        "transformers_version": _package_version("transformers"),
+        "datasets_version": _package_version("datasets"),
+        "peft_version": _package_version("peft"),
+        "cuda_available": torch.cuda.is_available(),
+        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
     }
     (output_dir / "run_manifest.json").write_text(
         json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8"
