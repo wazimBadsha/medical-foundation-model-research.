@@ -66,3 +66,48 @@ The initial project plan describes a Qwen3-compatible supervised fine-tuning sca
 - [ ] Publish measured results, limitations, and reproducibility metadata.
 
 See [the experiment plan](docs/experiment-plan.md), [data governance](docs/data-governance.md), and [the evidence register](research/claim-register.md).
+
+
+## Run the scaffold
+
+Python 3.10+ is required. Install the lightweight validation/test dependencies first:
+
+~~~bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+~~~
+
+Validate the checked-in synthetic fixtures:
+
+~~~bash
+mfm-validate-data --kind sft --input data/examples/train.jsonl
+mfm-validate-data --kind evaluation --input data/examples/evaluation.jsonl
+pytest
+ruff check .
+~~~
+
+Install the optional model-training dependencies when a compatible PyTorch environment and sufficient accelerator memory are available:
+
+~~~bash
+python -m pip install -e ".[train]"
+mfm-train --config configs/sft.yaml
+mfm-evaluate --config configs/evaluation.yaml
+~~~
+
+Before a real run:
+
+1. Replace mutable model branch references with immutable model commit revisions.
+2. Use only approved, rights-cleared data; the checked-in examples are synthetic arithmetic fixtures, not medical data.
+3. Review GPU memory requirements and choose batch size, sequence length, and precision for the actual hardware.
+4. Set a distinct output directory for each experiment and preserve the generated run manifest.
+5. Define task-specific metrics and inspect failure cases; lexical exact match and token F1 are not clinical-quality or safety measures.
+
+The training baseline currently computes causal language-model loss over the complete formatted sequence. It is intentionally simple and should be compared with assistant-only loss masking before drawing conclusions about instruction-tuning quality.
+
+## Current implementation status
+
+Implemented: JSONL schema validation, duplicate-ID checks, configurable LoRA/SFT training, deterministic greedy-generation evaluation, lexical diagnostic metrics, synthetic fixtures, unit tests, and CI configuration.
+
+Not yet implemented: approved medical dataset ingestion, immutable experiment artifact storage, assistant-only loss masking, robust benchmark suites, verifier training/evaluation, agent tool sandbox, distributed training, and clinical validation. No training run is represented as completed by the presence of this code.
