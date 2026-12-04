@@ -7,7 +7,6 @@ from typing import Any
 
 from mfm_research.data import SFTRecord
 
-
 _COMMIT_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
 
 
