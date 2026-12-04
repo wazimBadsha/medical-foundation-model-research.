@@ -65,7 +65,9 @@ def tokenize_record(
                 for token_id, is_assistant in zip(input_ids, assistant_mask, strict=True)
             ]
             if all(label == -100 for label in labels):
-                raise ValueError(f"Record {record.id} has no assistant tokens marked for training.")
+                raise ValueError(
+                    f"Record {record.id} has no assistant tokens marked for training."
+                )
             return {
                 "input_ids": input_ids,
                 "attention_mask": list(encoded["attention_mask"]),
@@ -92,7 +94,7 @@ def tokenize_record(
             "Assistant-only loss requires a tokenizer chat template with assistant masks. "
             "Configure a compatible template or explicitly disable assistant_only_loss."
         )
-    text = "\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
+    text = "\\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
     encoded = tokenizer(text, truncation=True, max_length=max_length, padding=False)
     input_ids = list(encoded["input_ids"])
     return {
