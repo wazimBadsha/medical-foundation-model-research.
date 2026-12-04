@@ -1,0 +1,1 @@
+{"id":"synthetic-verifier-001","answer":"The synthetic sample result is four.","claims":[{"text":"The synthetic sample result is four","evidence_ids":["SYNTH-001"]}],"evidence":[{"id":"SYNTH-001","text":"Synthetic fixture: the sample arithmetic result is four.","source":"checked-in synthetic fixture"}]}
