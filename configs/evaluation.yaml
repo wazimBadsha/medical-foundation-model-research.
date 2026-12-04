@@ -1,6 +1,6 @@
 model:
   name_or_path: Qwen/Qwen3-8B-Base
-  revision: main
+  revision: REPLACE_WITH_IMMUTABLE_COMMIT_SHA
   adapter_path: null
   trust_remote_code: false
   torch_dtype: bfloat16
