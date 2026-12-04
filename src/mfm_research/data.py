@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -44,7 +45,7 @@ def iter_jsonl(path: str | Path) -> Iterator[tuple[int, dict[str, Any]]]:
                     f"{source}:{line_number}: invalid JSON: {exc.msg}"
                 ) from exc
             if not isinstance(value, dict):
-                raise ValueError(f"{source}:{line_number}: each JSONL row must be an object")
+                raise TypeError(f"{source}:{line_number}: each JSONL row must be an object")
             yield line_number, value
 
 
