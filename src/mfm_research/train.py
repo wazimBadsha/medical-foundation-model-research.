@@ -141,7 +141,7 @@ def run_training(config: dict[str, Any]) -> Path:
         save_steps=int(train_cfg.get("save_steps", 100)),
         eval_steps=int(train_cfg.get("eval_steps", 100)),
         max_steps=int(train_cfg.get("max_steps", -1)),
-        evaluation_strategy="steps" if eval_dataset is not None else "no",
+        eval_strategy="steps" if eval_dataset is not None else "no",
         save_strategy="steps",
         load_best_model_at_end=eval_dataset is not None,
         metric_for_best_model="eval_loss" if eval_dataset is not None else None,
