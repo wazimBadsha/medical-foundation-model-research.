@@ -74,6 +74,12 @@ def run_evaluation(config: dict[str, Any]) -> Path:
     rows: list[dict[str, Any]] = []
     for record in records:
         prompt = record.prompt
+        if getattr(tokenizer, "chat_template", None):
+            prompt = tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         inputs = tokenizer(prompt, return_tensors="pt").to(device)
         with torch.inference_mode():
             generated = model.generate(
