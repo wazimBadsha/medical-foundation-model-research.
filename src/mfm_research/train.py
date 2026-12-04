@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import torch
+from datasets import Dataset
+from peft import LoraConfig, get_peft_model
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DataCollatorForLanguageModeling,
+    Trainer,
+    TrainingArguments,
+)
+
+from mfm_research.config import load_yaml
+from mfm_research.data import SFTRecord, iter_jsonl
+
+
+def _load_records(path: str, max_samples: int | None = None) -> list[SFTRecord]:
+    records = [SFTRecord.model_validate(value) for _, value in iter_jsonl(path)]
+    if max_samples is not None:
+        records = records[:max_samples]
+    if not records:
+        raise ValueError(f"No training records available in {path}")
+    return records
+
+
+def _format_record(record: SFTRecord, tokenizer: Any) -> str:
+    messages = [message.model_dump() for message in record.messages]
+    if getattr(tokenizer, "chat_template", None):
+        return tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=False
+        )
+    return "\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
+
+
+def _tokenize_dataset(records: list[SFTRecord], tokenizer: Any, max_length: int) -> Dataset:
+    texts = [_format_record(record, tokenizer) for record in records]
+    dataset = Dataset.from_dict({"text": texts})
+
+    def tokenize(batch: dict[str, list[str]]) -> dict[str, Any]:
+        encoded = tokenizer(
+            batch["text"],
+            truncation=True,
+            max_length=max_length,
+            padding=False,
+        )
+        encoded["labels"] = [ids.copy() for ids in encoded["input_ids"]]
+        return encoded
+
+    return dataset.map(tokenize, batched=True, remove_columns=["text"])
+
+
+def run_training(config: dict[str, Any]) -> Path:
+    model_cfg = config["model"]
+    data_cfg = config["data"]
+    train_cfg = config["training"]
+    lora_cfg = config["lora"]
+    runtime_cfg = config.get("runtime", {})
+
+    seed = int(train_cfg.get("seed", 42))
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    train_records = _load_records(data_cfg["train_file"], data_cfg.get("max_samples"))
+    validation_path = data_cfg.get("validation_file")
+    validation_records = (
+        _load_records(validation_path, data_cfg.get("max_samples"))
+        if validation_path and Path(validation_path).is_file()
+        else None
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_cfg["name_or_path"],
+        revision=model_cfg.get("revision"),
+        trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
+    )
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is None:
+            raise ValueError("Tokenizer must define either pad_token or eos_token")
+        tokenizer.pad_token = tokenizer.eos_token
+
+    dtype_name = model_cfg.get("torch_dtype", "auto")
+    dtype = getattr(torch, dtype_name) if dtype_name in {"float16", "bfloat16", "float32"} else "auto"
+    model = AutoModelForCausalLM.from_pretrained(
+        model_cfg["name_or_path"],
+        revision=model_cfg.get("revision"),
+        trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
+        torch_dtype=dtype,
+    )
+    model.config.pad_token_id = tokenizer.pad_token_id
+    if train_cfg.get("gradient_checkpointing", True):
+        model.gradient_checkpointing_enable()
+        model.config.use_cache = False
+
+    peft_config = LoraConfig(
+        r=int(lora_cfg["r"]),
+        lora_alpha=int(lora_cfg["alpha"]),
+        lora_dropout=float(lora_cfg["dropout"]),
+        target_modules=list(lora_cfg["target_modules"]),
+        bias=str(lora_cfg.get("bias", "none")),
+        task_type="CAUSAL_LM",
+    )
+    model = get_peft_model(model, peft_config)
+    model.print_trainable_parameters()
+
+    train_dataset = _tokenize_dataset(
+        train_records, tokenizer, int(model_cfg.get("max_seq_length", 2048))
+    )
+    eval_dataset = (
+        _tokenize_dataset(
+            validation_records, tokenizer, int(model_cfg.get("max_seq_length", 2048))
+        )
+        if validation_records
+        else None
+    )
+
+    output_dir = Path(train_cfg["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report_to = runtime_cfg.get("report_to", "none")
+    report_to = [] if report_to in (None, "none", "null") else report_to
+    args = TrainingArguments(
+        output_dir=str(output_dir),
+        seed=seed,
+        num_train_epochs=float(train_cfg.get("num_train_epochs", 1)),
+        per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 1)),
+        per_device_eval_batch_size=int(train_cfg.get("per_device_eval_batch_size", 1)),
+        gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 1)),
+        learning_rate=float(train_cfg.get("learning_rate", 1e-4)),
+        weight_decay=float(train_cfg.get("weight_decay", 0.0)),
+        warmup_ratio=float(train_cfg.get("warmup_ratio", 0.0)),
+        logging_steps=int(train_cfg.get("logging_steps", 10)),
+        save_steps=int(train_cfg.get("save_steps", 100)),
+        eval_steps=int(train_cfg.get("eval_steps", 100)),
+        max_steps=int(train_cfg.get("max_steps", -1)),
+        evaluation_strategy="steps" if eval_dataset is not None else "no",
+        save_strategy="steps",
+        load_best_model_at_end=eval_dataset is not None,
+        metric_for_best_model="eval_loss" if eval_dataset is not None else None,
+        greater_is_better=False if eval_dataset is not None else None,
+        bf16=bool(runtime_cfg.get("bf16", False)) and torch.cuda.is_available(),
+        fp16=bool(runtime_cfg.get("fp16", False)) and torch.cuda.is_available(),
+        use_cpu=bool(runtime_cfg.get("use_cpu", False)),
+        gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
+        report_to=report_to,
+        remove_unused_columns=True,
+    )
+    trainer = Trainer(
+        model=model,
+        args=args,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
+        data_collator=DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False),
+    )
+    trainer.train()
+    trainer.save_model(str(output_dir))
+    tokenizer.save_pretrained(str(output_dir))
+
+    manifest = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "model_name_or_path": model_cfg["name_or_path"],
+        "model_revision": model_cfg.get("revision"),
+        "train_file": data_cfg["train_file"],
+        "validation_file": validation_path if eval_dataset is not None else None,
+        "train_records": len(train_records),
+        "validation_records": len(validation_records) if validation_records else 0,
+        "seed": seed,
+        "config": config,
+        "note": "Full-sequence causal language-model loss; inspect and adapt masking for task-specific SFT.",
+    }
+    (output_dir / "run_manifest.json").write_text(
+        json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8"
+    )
+    return output_dir
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run LoRA supervised fine-tuning.")
+    parser.add_argument("--config", default="configs/sft.yaml")
+    args = parser.parse_args()
+    output = run_training(load_yaml(args.config))
+    print(f"Training artifacts saved to {output}")
+
+
+if __name__ == "__main__":
+    main()
