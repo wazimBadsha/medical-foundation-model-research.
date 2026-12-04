@@ -22,7 +22,7 @@ Research orchestration and benchmark execution should be automatable and reprodu
 
 ## What exists today
 
-The initial project plan describes a Qwen3-compatible supervised fine-tuning scaffold with dataset governance checks, adapter-aware evaluation, and a vLLM serving path. This repository currently contains the research plan and governance documentation; implementation components must be added and tested before they are represented as available. No trained checkpoint or independent medical benchmark result is included here.
+The repository contains a lightweight, synthetic-fixture-first implementation baseline: JSONL schema validation, LoRA supervised fine-tuning, assistant-only loss masking (for compatible chat templates), greedy-generation evaluation, local JSONL training metrics, run manifests with model/data/config hashes, a heuristic evidence verifier, and a permission-gated mock tool registry. GitHub Actions runs lint, tests, and synthetic fixture validation. These are engineering prototypes; they do not constitute a trained medical model, clinically meaningful verifier, production agent, or validated medical benchmark. No trained checkpoint or independent medical benchmark result is included here.
 
 ## Research principles
 
@@ -104,10 +104,10 @@ Before a real run:
 4. Set a distinct output directory for each experiment and preserve the generated run manifest.
 5. Define task-specific metrics and inspect failure cases; lexical exact match and token F1 are not clinical-quality or safety measures.
 
-The training baseline currently computes causal language-model loss over the complete formatted sequence. It is intentionally simple and should be compared with assistant-only loss masking before drawing conclusions about instruction-tuning quality.
+Assistant-only loss masking is enabled in the SFT configuration. It requires a tokenizer chat template that returns an assistant-token mask; the pipeline fails closed rather than silently reverting to full-sequence loss. The configured model revision is a placeholder and must be replaced with an immutable upstream commit SHA before training. Training has not been run or validated on accelerator hardware.
 
 ## Current implementation status
 
-Implemented: JSONL schema validation, duplicate-ID checks, configurable LoRA/SFT training, deterministic greedy-generation evaluation, lexical diagnostic metrics, synthetic fixtures, unit tests, and CI configuration.
+Implemented (code present; subject to CI verification): JSONL schema validation and duplicate-ID checks; configurable LoRA/SFT training; assistant-only loss-mask helper with fail-closed behavior; deterministic greedy-generation evaluation and lexical diagnostic metrics; local JSONL training metrics; run manifests with SHA-256 fingerprints and pinned model revision validation; heuristic evidence-verifier prototype; permission-gated deterministic mock-tool registry; synthetic fixtures and unit tests.
 
-Not yet implemented: approved medical dataset ingestion, immutable experiment artifact storage, assistant-only loss masking, robust benchmark suites, verifier training/evaluation, agent tool sandbox, distributed training, and clinical validation. No training run is represented as completed by the presence of this code.
+Not yet implemented or validated: approved medical dataset ingestion; remote/immutable artifact storage; a semantic or clinically validated verifier; robust medical benchmark suites and expert adjudication; production agent orchestration or real external tool integrations; distributed training; an actual training run/checkpoint; performance measurements; and clinical validation. The verifier's lexical overlap score is only a weak diagnostic and must never be interpreted as evidence of medical correctness or safety.
