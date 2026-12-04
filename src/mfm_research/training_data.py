@@ -94,7 +94,7 @@ def tokenize_record(
             "Assistant-only loss requires a tokenizer chat template with assistant masks. "
             "Configure a compatible template or explicitly disable assistant_only_loss."
         )
-    text = "\\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
+    text = "\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
     encoded = tokenizer(text, truncation=True, max_length=max_length, padding=False)
     input_ids = list(encoded["input_ids"])
     return {
