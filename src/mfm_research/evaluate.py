@@ -7,10 +7,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import torch
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
 from mfm_research.config import load_yaml
 from mfm_research.data import EvaluationRecord, iter_jsonl
 
@@ -44,6 +40,10 @@ def load_eval_records(path: str) -> list[EvaluationRecord]:
 
 
 def run_evaluation(config: dict[str, Any]) -> Path:
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     model_cfg = config["model"]
     data_cfg = config["data"]
     gen_cfg = config.get("generation", {})
@@ -55,6 +55,8 @@ def run_evaluation(config: dict[str, Any]) -> Path:
         trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
     )
     if tokenizer.pad_token is None:
+        if tokenizer.eos_token is None:
+            raise ValueError("Tokenizer must define either pad_token or eos_token")
         tokenizer.pad_token = tokenizer.eos_token
     dtype_name = model_cfg.get("torch_dtype", "auto")
     dtype = getattr(torch, dtype_name) if dtype_name in {"float16", "bfloat16", "float32"} else "auto"
