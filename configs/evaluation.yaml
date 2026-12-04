@@ -1,0 +1,17 @@
+model:
+  name_or_path: Qwen/Qwen3-8B-Base
+  revision: main
+  adapter_path: null
+  trust_remote_code: false
+  torch_dtype: bfloat16
+
+data:
+  input_file: data/examples/evaluation.jsonl
+  output_file: artifacts/evaluation/results.json
+
+generation:
+  max_new_tokens: 256
+  do_sample: false
+  temperature: 1.0
+  top_p: 1.0
+  batch_size: 1
